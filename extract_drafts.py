@@ -3,8 +3,7 @@ import time
 import logging
 import sqlite3
 import json
-import re
-from bs4 import BeautifulSoup
+from urllib.parse import urlencode
 import csv
 
 # Setup logging
@@ -14,7 +13,63 @@ logger = logging.getLogger(__name__)
 # Constants
 DB_FILE = "matches.db"
 JSONL_FILE = "drafts.jsonl"
-DOTABUFF_URL_TEMPLATE = "https://www.dotabuff.com/esports/matches?page={page}"
+MATCH_IDS_JSON = "match_ids.json"
+TEAM_IDS_CACHE = "team_ids.json"
+OPENDOTA_PUBLIC_MATCHES = "https://api.opendota.com/api/publicMatches"
+OPENDOTA_TEAMS = "https://api.opendota.com/api/teams"
+OPENDOTA_TEAM_MATCHES = "https://api.opendota.com/api/teams/{}/matches"
+
+TARGET_TEAMS = [
+    "GamerLegion",
+    "Amaru Gaming",
+    "HEROIC",
+    "AVULUS",
+    "MOUZ",
+    "Natus Vincere",
+    "Team Liquid",
+    "Tundra Esports",
+    "Virtus.pro",
+    "Zero Tenacity",
+    "1w Team",
+    "Aurora Gaming",
+    "BetBoom Team",
+    "L1GA TEAM",
+    "PARIVISION",
+    "Team Spirit",
+    "Team Yandex",
+    "Vici Gaming",
+    "Xtreme Gaming",
+    "Yakult Brothers",
+    "Execration",
+    "OG",
+    "Team Lynx",
+    "Navi Junior",
+    "REKONIX",
+    "Team Nemesis",
+    "Nigma Galaxy",
+    "Team Falcons"
+]
+
+MIN_PATCH = 59
+MIN_MATCH_ID = 8606592816
+TEAM_MATCH_LIMIT = 200
+
+REQUEST_TIMEOUT = 10
+MAX_RETRIES = 3
+RETRY_BACKOFF = 2
+
+
+def safe_get(url, params=None, headers=None):
+    """GET with timeout/retry to avoid hanging."""
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            return requests.get(url, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException as exc:
+            logger.warning(f"Request failed (attempt {attempt}/{MAX_RETRIES}) url={url} error={exc}")
+            if attempt < MAX_RETRIES:
+                time.sleep(RETRY_BACKOFF * attempt)
+            else:
+                return None
 
 
 
@@ -113,51 +168,6 @@ def process_draft(match, jsonl_path, db_conn):
 
 
 
-# 5. Scrape match IDs from Dotabuff and return them
-
-
-def scrape_match_ids(page_limit=1):
-    """Scrape Dotabuff esports matches for match IDs."""
-    match_ids = []
-    page = 1
-    match_url_pattern = re.compile(r"^/matches/(\d+)$")
-
-    while page <= page_limit:
-        url = DOTABUFF_URL_TEMPLATE.format(page=page)
-        logger.info(f"Scraping {url}")
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
-        }
-
-        response = requests.get(url, headers=headers)
-
-        if response.status_code == 429:
-            logger.warning("Too many requests, sleeping for 60 seconds...")
-            time.sleep(60)
-            continue
-
-        if response.status_code != 200:
-            logger.warning(f"Failed to fetch {url}, status code: {response.status_code}")
-            break
-
-        soup = BeautifulSoup(response.text, "html.parser")
-        links = soup.find_all("a", href=match_url_pattern)
-
-        if not links:
-            logger.warning(f"No match links found on page {page}.")
-            break
-
-        for link in links:
-            match_id = match_url_pattern.match(link["href"]).group(1)
-            if match_id not in match_ids:
-                match_ids.append(match_id)
-
-        logger.info(f"Found {len(links)} match IDs on page {page}")
-        page += 1
-        time.sleep(2)
-
-    return match_ids
-
 def fetch_matches_from_league(league_id):
     """Fetch match IDs for a specific league ID from OpenDota API."""
     url = f"https://api.opendota.com/api/leagues/{league_id}/matches"
@@ -180,6 +190,227 @@ def fetch_matches_from_league(league_id):
     logger.info(f"Fetched {len(match_ids)} matches for league {league_id}")
     return match_ids
 
+def fetch_team_id(team_name):
+    """Search OpenDota teams by name and return the best matching ID."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+    }
+    response = safe_get(OPENDOTA_TEAMS, params={"search": team_name}, headers=headers)
+    if response is None:
+        logger.warning(f"Failed to search team {team_name}: request error")
+        return None
+
+    if response.status_code == 429:
+        logger.warning(f"Rate limit reached while searching team {team_name}, sleeping...")
+        time.sleep(60)
+        return None
+
+    if response.status_code != 200:
+        logger.warning(f"Failed to search team {team_name}: {response.status_code}")
+        return None
+
+    teams = response.json()
+    if not teams:
+        return None
+
+    for team in teams:
+        if team.get("name", "").strip().lower() == team_name.strip().lower():
+            return team.get("team_id")
+
+    return teams[0].get("team_id")
+
+
+def load_team_id_cache(path=TEAM_IDS_CACHE):
+    """Load cached team IDs from disk."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and "team_ids" in data and isinstance(data["team_ids"], dict):
+            return data["team_ids"]
+        if isinstance(data, dict):
+            return data
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        logger.warning(f"Failed to read team ID cache {path}: {exc}")
+        return {}
+    return {}
+
+
+def save_team_id_cache(team_ids, path=TEAM_IDS_CACHE):
+    """Save cached team IDs to disk."""
+    payload = {"team_ids": team_ids, "total": len(team_ids)}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    logger.info(f"Saved team ID cache to {path} (total={len(team_ids)})")
+
+
+def fetch_team_matches(team_id, limit=TEAM_MATCH_LIMIT):
+    """Fetch recent matches for a team from OpenDota."""
+    url = OPENDOTA_TEAM_MATCHES.format(team_id)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+    }
+    response = safe_get(url, params={"limit": limit}, headers=headers)
+    if response is None:
+        logger.warning(f"Failed to fetch matches for team {team_id}: request error")
+        return None
+
+    if response.status_code == 429:
+        logger.warning(f"Rate limit reached for team {team_id}, sleeping...")
+        time.sleep(60)
+        return None
+
+    if response.status_code != 200:
+        logger.warning(f"Failed to fetch matches for team {team_id}: {response.status_code}")
+        return None
+
+    return response.json()
+
+
+def collect_matches_from_teams(db_conn, team_names, per_team_limit=TEAM_MATCH_LIMIT):
+    """Collect recent matches from target teams (filter by match_id only)."""
+    team_ids = load_team_id_cache()
+    missing = []
+
+    logger.info("Step 1: Resolving team IDs from OpenDota...")
+    for name in team_names:
+        if name in team_ids and team_ids[name]:
+            logger.info(f"Team cached: {name} -> {team_ids[name]}")
+            continue
+        team_id = fetch_team_id(name)
+        if team_id is None:
+            logger.warning(f"Team not found: {name}")
+            missing.append(name)
+            continue
+        team_ids[name] = team_id
+        logger.info(f"Team resolved: {name} -> {team_id}")
+        time.sleep(0.2)
+
+    save_team_id_cache(team_ids)
+
+    logger.info(f"Resolved {len(team_ids)} teams, missing {len(missing)}.")
+    if missing:
+        logger.info(f"Missing teams: {', '.join(missing)}")
+
+    logger.info("Step 2: Fetching recent matches per team and filtering by version...")
+    all_match_ids = set()
+    for name, team_id in team_ids.items():
+        matches = fetch_team_matches(team_id, limit=per_team_limit)
+        if not matches:
+            logger.warning(f"No matches returned for team {name} ({team_id})")
+            continue
+
+        total = len(matches)
+        filtered_ids = {
+            m.get("match_id")
+            for m in matches
+            if m.get("match_id") and m.get("match_id") >= MIN_MATCH_ID
+        }
+
+        before = len(all_match_ids)
+        all_match_ids.update(filtered_ids)
+        added = len(all_match_ids) - before
+
+        logger.info(
+            f"{name} ({team_id}): fetched={total} id>= {MIN_MATCH_ID}={len(filtered_ids)} added_new={added}"
+        )
+        time.sleep(0.2)
+
+    logger.info(f"Step 3: Total unique matches after de-duplication: {len(all_match_ids)}")
+
+    new_matches = [m for m in all_match_ids if not is_match_in_db(db_conn, m)]
+    logger.info(f"Matches not in DB (to process): {len(new_matches)}")
+
+    return new_matches
+
+
+def save_match_ids_json(path, match_ids):
+    """Save match IDs to a JSON file for quick inspection."""
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"match_ids": sorted(match_ids, reverse=True), "total": len(match_ids)}, f, ensure_ascii=False, indent=2)
+    logger.info(f"Saved {len(match_ids)} match IDs to {path}")
+
+
+def load_jsonl_match_ids(path):
+    """Load existing match IDs from a JSONL file to avoid duplicate API calls."""
+    match_ids = set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                match_id = data.get("match_id")
+                if match_id is not None:
+                    match_ids.add(match_id)
+    except FileNotFoundError:
+        return match_ids
+    except Exception as exc:
+        logger.warning(f"Failed to read {path}: {exc}")
+    return match_ids
+
+def fetch_public_matches(less_than_match_id=None):
+    """Fetch a page of recent public matches from OpenDota."""
+    params = {}
+    if less_than_match_id:
+        params["less_than_match_id"] = less_than_match_id
+    url = OPENDOTA_PUBLIC_MATCHES
+    if params:
+        url = f"{url}?{urlencode(params)}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+    }
+    response = safe_get(url, headers=headers)
+    if response is None:
+        logger.warning("Failed to fetch public matches: request error")
+        return None
+
+    if response.status_code == 429:
+        logger.warning("Rate limit reached for publicMatches, sleeping...")
+        time.sleep(60)
+        return None
+
+    if response.status_code != 200:
+        logger.warning(f"Failed to fetch public matches: {response.status_code}")
+        return None
+
+    return response.json()
+
+def fetch_recent_match_ids(db_conn, target_count=200):
+    """Fetch recent match IDs from OpenDota public matches, skipping existing DB entries."""
+    match_ids = []
+    less_than = None
+
+    while len(match_ids) < target_count:
+        matches = fetch_public_matches(less_than_match_id=less_than)
+        if not matches:
+            break
+
+        for match in matches:
+            match_id = match.get("match_id")
+            if not match_id:
+                continue
+            if is_match_in_db(db_conn, match_id):
+                continue
+            match_ids.append(match_id)
+            if len(match_ids) >= target_count:
+                break
+
+        # Use the last match_id as a cursor to go further back in time
+        last_match_id = matches[-1].get("match_id")
+        if not last_match_id:
+            break
+        less_than = last_match_id
+
+        time.sleep(1)
+
+    return match_ids
+
 
 # 6. Fetch match details from OpenDota API
 def fetch_match_details(match_id):
@@ -188,7 +419,10 @@ def fetch_match_details(match_id):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
     }
-    response = requests.get(url, headers=headers)
+    response = safe_get(url, headers=headers)
+    if response is None:
+        logger.warning(f"Failed to fetch match {match_id}: request error")
+        return None
 
     if response.status_code == 429:
         logger.warning(f"Rate limit reached for match {match_id}, sleeping...")
@@ -207,26 +441,16 @@ def main():
     init_db()
     db_conn = sqlite3.connect(DB_FILE)
 
-    # Get user input to choose method
-    choice = input("Choose scraping method (1 for Dotabuff, 2 for League IDs from CSV): ").strip()
-
-    if choice == "1":
-        # Scrape match IDs from Dotabuff
-        match_ids = scrape_match_ids(page_limit=10)
-    elif choice == "2":
-        # Read league IDs from CSV and fetch match IDs
-        league_ids = read_league_ids("league_ids.csv")
-        match_ids = []
-        for league_id in league_ids:
-            league_match_ids = fetch_matches_from_league(league_id)
-            if league_match_ids:
-                match_ids.extend(league_match_ids)
-    else:
-        logger.warning("Invalid choice, exiting.")
-        db_conn.close()
-        return
+    logger.info("Collecting matches from target teams (OpenDota only, no Dotabuff).")
+    match_ids = collect_matches_from_teams(db_conn, TARGET_TEAMS)
+    processed_match_ids = []
+    jsonl_match_ids = load_jsonl_match_ids(JSONL_FILE)
+    logger.info(f"Loaded {len(jsonl_match_ids)} match IDs from {JSONL_FILE}.")
 
     for match_id in match_ids:
+        if match_id in jsonl_match_ids:
+            logger.info(f"Skipping match {match_id}, already in JSONL.")
+            continue
         if is_match_in_db(db_conn, match_id):
             logger.info(f"Skipping match {match_id}, already in DB.")
             continue
@@ -234,9 +458,23 @@ def main():
         logger.info(f"Processing match {match_id}")
         match_data = fetch_match_details(match_id)
 
-        if match_data:
-            process_draft(match_data, JSONL_FILE, db_conn)
+        if not match_data:
+            logger.warning(f"Skipping match {match_id} — no match details.")
+            continue
 
+        patch = match_data.get("patch") or 0
+        game_mode = match_data.get("game_mode")
+        if patch != MIN_PATCH:
+            logger.info(f"Skipping match {match_id} — patch {patch} != {MIN_PATCH}.")
+            continue
+        if game_mode != 2:
+            logger.info(f"Skipping match {match_id} — not Captains Mode (game_mode={game_mode}).")
+            continue
+
+        processed_match_ids.append(match_id)
+        process_draft(match_data, JSONL_FILE, db_conn)
+
+    save_match_ids_json(MATCH_IDS_JSON, processed_match_ids)
     db_conn.close()
     logger.info("Finished processing all matches.")
 

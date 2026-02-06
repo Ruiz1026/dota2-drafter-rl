@@ -1,21 +1,27 @@
 import json
+from pathlib import Path
+import time
+import re
+import requests
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from peft import PeftModel
 import torch
-import re
 
 # === Load hero ID to name mapping ===
 with open("hero_key.json", "r") as f:
     hero_id_to_name = json.load(f)
 hero_name_to_id = {v.lower(): int(k) for k, v in hero_id_to_name.items()}
 HERO_POOL = set(map(int, hero_id_to_name.keys()))
+MATCHUPS_API = "https://api.opendota.com/api/heroes/{}/matchups"
+MATCHUPS_CACHE = {}
+MATCHUPS_CACHE_FILE = Path("hero_matchups.json")
 
 def hero_name(hero_id):
     return hero_id_to_name.get(str(hero_id), f"Hero {hero_id}")
 
 # === Load model and tokenizer ===
-base_model_path = "microsoft/phi-3-mini-4k-instruct"
-lora_model_path = "./outputs/phi3-draft-model"
+base_model_path = "Qwen/Qwen2.5-3B-Instruct"
+lora_model_path = "./outputs/qwen2_5-3b-draft-model"
 
 tokenizer = AutoTokenizer.from_pretrained(base_model_path, trust_remote_code=True)
 base_model = AutoModelForCausalLM.from_pretrained(
@@ -50,11 +56,17 @@ CM_ORDER = [
 ]
 
 TEAM_ORDER = [
-    team1, team2, team2, team1, team2, team2, team1,
+    # First ban phase (7.40): team1, team1, team2, team2, team1, team2, team2
+    team1, team1, team2, team2, team1, team2, team2,
+    # First pick phase
     team1, team2,
+    # Second ban phase
     team1, team1, team2,
+    # Second pick phase
     team2, team1, team1, team2, team2, team1,
-    team1, team2, team2, team1,
+    # Third ban phase (7.40): team1, team2, team1, team2
+    team1, team2, team1, team2,
+    # Final pick phase
     team1, team2
 ]
 
@@ -90,28 +102,86 @@ def get_user_hero_choice(is_pick):
         except Exception as e:
             print("Invalid input:", e)
 
+def load_matchups_cache_file():
+    if not MATCHUPS_CACHE_FILE.exists():
+        return
+    try:
+        data = json.loads(MATCHUPS_CACHE_FILE.read_text(encoding="utf-8"))
+        heroes = data.get("heroes", {})
+        for hero_id_str, entry in heroes.items():
+            matchups = entry.get("matchups")
+            if matchups is not None:
+                MATCHUPS_CACHE[int(hero_id_str)] = matchups
+    except Exception:
+        return
+
+
+def fetch_matchups(hero_id):
+    if hero_id in MATCHUPS_CACHE:
+        return MATCHUPS_CACHE[hero_id]
+    url = MATCHUPS_API.format(hero_id)
+    try:
+        resp = requests.get(url, timeout=10)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        MATCHUPS_CACHE[hero_id] = data
+        time.sleep(0.2)
+        return data
+    except requests.RequestException:
+        return None
+
+
+def matchup_winrate(hero_id, opponent_id):
+    matchups = fetch_matchups(hero_id)
+    if not matchups:
+        return None
+    for item in matchups:
+        if item.get("hero_id") == opponent_id:
+            games = item.get("games_played") or 0
+            wins = item.get("wins") or 0
+            return wins / games if games else None
+    return None
+
+
 def predict_win_probability(draft):
-    prompt = (
-        f"Given the following Dota 2 Captain’s Mode draft sequence, what is the probability that Radiant will win? "
-        f"Respond only with a float between 0 and 1.\n\n"
-        f"{format_draft_sequence(draft)}\n\n"
-        "Radiant win probability:"
-    )
+    radiant_picks = [entry["hero_id"] for entry in draft if entry["is_pick"] and entry["team"] == 0]
+    dire_picks = [entry["hero_id"] for entry in draft if entry["is_pick"] and entry["team"] == 1]
+    if not radiant_picks or not dire_picks:
+        return None
+    rates = []
+    for r in radiant_picks:
+        for d in dire_picks:
+            rate = matchup_winrate(r, d)
+            if rate is not None:
+                rates.append(rate)
+    if not rates:
+        return None
+    return sum(rates) / len(rates)
+
+
+def generate_ai_output(prompt, max_new_tokens=8):
     inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
     output = model.generate(
         **inputs,
-        max_new_tokens=32,
+        max_new_tokens=max_new_tokens,
         do_sample=True,
-        use_cache=False
+        temperature=0.7,
+        use_cache=False,
+        pad_token_id=tokenizer.eos_token_id,
     )
-    result = tokenizer.decode(output[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True).strip()
-    try:
-        prob = float(re.findall(r"[0-1]\.\d+", result)[0])
-        return prob
-    except:
-        return None
+    return tokenizer.decode(output[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True)
+
+
+def parse_hero_id(suggestion, unavailable):
+    candidates = [int(x) for x in re.findall(r"\d+", suggestion)]
+    for candidate in candidates:
+        if candidate in HERO_POOL and candidate not in unavailable:
+            return candidate
+    return None
 
 # === Draft Loop ===
+load_matchups_cache_file()
 for turn, (is_pick, team) in enumerate(zip(CM_ORDER, TEAM_ORDER)):
     print(f"\n--- Turn {turn + 1} ---")
     print(f"Current Draft:\n{format_draft_sequence(draft_sequence)}")
@@ -121,30 +191,30 @@ for turn, (is_pick, team) in enumerate(zip(CM_ORDER, TEAM_ORDER)):
         hero_id = get_user_hero_choice(is_pick)
     else:
         print("AI's Turn...")
-        prompt = (
-            f"Given the following Dota 2 Captain’s Mode draft sequence, suggest the next hero to "
-            f"{'pick' if is_pick else 'ban'} for {'Radiant' if team == 0 else 'Dire'}:\n"
+        instruction = (
+            "Draft so far:\n"
+            f"{format_draft_sequence(draft_sequence)}\n"
+            f"What hero should {'Radiant' if team == 0 else 'Dire'} "
+            f"{'pick' if is_pick else 'ban'} next?\n"
+            "Respond with only the hero ID number (e.g., 23)."
         )
-        prompt += format_draft_sequence(draft_sequence)
-        prompt += "\nNext action:\n"
+        prompt = f"### Instruction:\n{instruction}\n### Response:\n"
 
-        inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
-        output = model.generate(
-            **inputs,
-            max_new_tokens=32,
-            do_sample=True,
-            top_k=40,
-            temperature=0.4,
-            use_cache=False
-        )
-        suggestion = tokenizer.decode(output[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True)
+        suggestion = generate_ai_output(prompt, max_new_tokens=8)
+        print(f"AI raw output: {suggestion}")
+        hero_id = parse_hero_id(suggestion, picked_or_banned)
 
-        match = re.search(r"Hero\s+(\d+)", suggestion)
-        if match:
-            hero_id = int(match.group(1))
-            if hero_id in picked_or_banned or hero_id not in HERO_POOL:
-                hero_id = next(iter(HERO_POOL - picked_or_banned))
-        else:
+        if hero_id is None:
+            stricter_prompt = (
+                f"{prompt}"
+                "Only output a single integer hero ID. Example: 23\n"
+                "### Response:\n"
+            )
+            suggestion = generate_ai_output(stricter_prompt, max_new_tokens=4)
+            print(f"AI retry output: {suggestion}")
+            hero_id = parse_hero_id(suggestion, picked_or_banned)
+
+        if hero_id is None:
             hero_id = next(iter(HERO_POOL - picked_or_banned))
 
         print(f"AI chose to {'pick' if is_pick else 'ban'} {hero_name(hero_id)} (ID: {hero_id})")

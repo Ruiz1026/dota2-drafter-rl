@@ -12,9 +12,17 @@ cursor.execute("SELECT draft_sequence FROM drafts")
 rows = cursor.fetchall()
 
 data = []
+rows_total = 0
+rows_used = 0
+rows_skipped_none = 0
+rows_skipped_parse = 0
 
 for row in rows:
+    rows_total += 1
     try:
+        if row[0] is None:
+            rows_skipped_none += 1
+            continue
         sequence = json.loads(row[0])  # Parse the draft_sequence
         actions = sorted(sequence, key=lambda x: x["order"])  # Ensure correct order
 
@@ -43,12 +51,29 @@ for row in rows:
                 "input": "",
                 "output": output_text
             })
+        if actions:
+            rows_used += 1
 
     except Exception as e:
+        rows_skipped_parse += 1
         print(f"Skipping a row due to error: {e}")
         continue
 
 conn.close()
+
+# Report processing summary before splitting
+print(
+    "Summary: "
+    f"rows_total={rows_total} "
+    f"rows_used={rows_used} "
+    f"rows_skipped_none={rows_skipped_none} "
+    f"rows_skipped_parse={rows_skipped_parse} "
+    f"samples_total={len(data)}"
+)
+
+if not data:
+    print("No training samples generated. Check draft_sequence data in matches.db.")
+    raise SystemExit(1)
 
 # Shuffle and split
 random.shuffle(data)

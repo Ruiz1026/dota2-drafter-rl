@@ -1,3 +1,15 @@
 outputs/
 phi3-draft-model/
 phi3-draft-model/**
+data/
+*.db
+drafts.jsonl
+dota2trainingData/
+dota2trainingData_old/
+hero_matchups.json
+match_ids.json
+team_ids.json
+Miniconda3-latest-Linux-x86_64.sh
+cuda-keyring_1.1-1_all.deb
+*.pyc
+__pycache__/

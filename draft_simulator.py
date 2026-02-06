@@ -20,13 +20,13 @@ def hero_name(hero_id):
     return hero_id_to_name.get(str(hero_id), f"Hero {hero_id}")
 
 # === Load model and tokenizer ===
-base_model_path = "Qwen/Qwen2.5-3B-Instruct"
-lora_model_path = "./outputs/qwen2_5-3b-draft-model"
+base_model_path = "/root/autodl-tmp/models/Qwen2.5-3B-Instruct"
+lora_model_path = "./outputs/qwen2_5-3b-grpo/checkpoint-4248"
 
 tokenizer = AutoTokenizer.from_pretrained(base_model_path, trust_remote_code=True)
 base_model = AutoModelForCausalLM.from_pretrained(
     base_model_path,
-    attn_implementation="flash_attention_2",
+    attn_implementation="sdpa",
     device_map="auto",
     trust_remote_code=True,
     torch_dtype=torch.float16
@@ -102,6 +102,28 @@ def get_user_hero_choice(is_pick):
         except Exception as e:
             print("Invalid input:", e)
 
+def _normalize_matchups(matchups):
+    normalized = {}
+    for item in matchups or []:
+        opponent_id = item.get("opponent_id")
+        if opponent_id is None:
+            opponent_id = item.get("hero_id")
+        if opponent_id is None:
+            continue
+        winrate = item.get("winrate")
+        if winrate is None:
+            games = item.get("games")
+            if games is None:
+                games = item.get("games_played")
+            wins = item.get("wins")
+            if games:
+                winrate = wins / games
+        if winrate is None:
+            continue
+        normalized[int(opponent_id)] = float(winrate)
+    return normalized
+
+
 def load_matchups_cache_file():
     if not MATCHUPS_CACHE_FILE.exists():
         return
@@ -111,7 +133,7 @@ def load_matchups_cache_file():
         for hero_id_str, entry in heroes.items():
             matchups = entry.get("matchups")
             if matchups is not None:
-                MATCHUPS_CACHE[int(hero_id_str)] = matchups
+                MATCHUPS_CACHE[int(hero_id_str)] = _normalize_matchups(matchups)
     except Exception:
         return
 
@@ -125,9 +147,9 @@ def fetch_matchups(hero_id):
         if resp.status_code != 200:
             return None
         data = resp.json()
-        MATCHUPS_CACHE[hero_id] = data
+        MATCHUPS_CACHE[hero_id] = _normalize_matchups(data)
         time.sleep(0.2)
-        return data
+        return MATCHUPS_CACHE[hero_id]
     except requests.RequestException:
         return None
 
@@ -136,12 +158,7 @@ def matchup_winrate(hero_id, opponent_id):
     matchups = fetch_matchups(hero_id)
     if not matchups:
         return None
-    for item in matchups:
-        if item.get("hero_id") == opponent_id:
-            games = item.get("games_played") or 0
-            wins = item.get("wins") or 0
-            return wins / games if games else None
-    return None
+    return matchups.get(opponent_id)
 
 
 def predict_win_probability(draft):

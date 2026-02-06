@@ -1,4 +1,4 @@
-base_model: Qwen/Qwen2.5-3B-Instruct
+base_model: /root/autodl-tmp/models/Qwen2.5-3B-Instruct
 model_type: qwen2
 tokenizer_type: AutoTokenizer
 

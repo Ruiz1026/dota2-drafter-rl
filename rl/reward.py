@@ -18,8 +18,30 @@ class MatchupCache:
         self.cache_path = cache_path
         self.fallback_api = fallback_api
         self.matchups: Dict[int, List[dict]] = {}
+        self.matchup_map: Dict[int, Dict[int, float]] = {}
+        self.hero_index: Dict[int, int] = {}
+        self.matchup_matrix: Optional[List[List[Optional[float]]]] = None
         if cache_path:
             self._load_cache(cache_path)
+
+    def _index_matchups(self, hero_id: int, matchups: List[dict]) -> None:
+        indexed: Dict[int, float] = {}
+        for item in matchups:
+            opponent_id = item.get("hero_id")
+            if opponent_id is None:
+                continue
+            games = item.get("games_played") or 0
+            wins = item.get("wins") or 0
+            if not games:
+                continue
+            indexed[opponent_id] = wins / games
+        self.matchup_map[hero_id] = indexed
+        if self.matchup_matrix is not None and hero_id in self.hero_index:
+            row = self.matchup_matrix[self.hero_index[hero_id]]
+            for opponent_id, rate in indexed.items():
+                idx = self.hero_index.get(opponent_id)
+                if idx is not None:
+                    row[idx] = rate
 
     def _load_cache(self, path: Path) -> None:
         if not path.exists():
@@ -30,6 +52,7 @@ class MatchupCache:
             matchups = entry.get("matchups")
             if matchups is not None:
                 self.matchups[int(hero_id_str)] = matchups
+                self._index_matchups(int(hero_id_str), matchups)
 
     def _fetch_matchups(self, hero_id: int) -> Optional[List[dict]]:
         for attempt in range(1, MAX_RETRIES + 1):
@@ -56,18 +79,40 @@ class MatchupCache:
         matchups = self._fetch_matchups(hero_id)
         if matchups is not None:
             self.matchups[hero_id] = matchups
+            self._index_matchups(hero_id, matchups)
         return matchups
 
     def hero_vs(self, hero_id: int, opponent_id: int) -> Optional[float]:
+        if self.matchup_matrix is not None:
+            row_idx = self.hero_index.get(hero_id)
+            col_idx = self.hero_index.get(opponent_id)
+            if row_idx is not None and col_idx is not None:
+                return self.matchup_matrix[row_idx][col_idx]
+        matchup_map = self.matchup_map.get(hero_id)
+        if matchup_map is not None:
+            return matchup_map.get(opponent_id)
         matchups = self.get_matchups(hero_id)
         if not matchups:
             return None
-        for item in matchups:
-            if item.get("hero_id") == opponent_id:
-                games = item.get("games_played") or 0
-                wins = item.get("wins") or 0
-                return wins / games if games else None
-        return None
+        self._index_matchups(hero_id, matchups)
+        return self.matchup_map.get(hero_id, {}).get(opponent_id)
+
+    def build_matrix(self, hero_pool: Set[int]) -> None:
+        hero_ids = sorted(hero_pool)
+        self.hero_index = {hero_id: idx for idx, hero_id in enumerate(hero_ids)}
+        size = len(hero_ids)
+        self.matchup_matrix = [[None] * size for _ in range(size)]
+        for hero_id in hero_ids:
+            if hero_id in self.matchup_map:
+                row = self.matchup_matrix[self.hero_index[hero_id]]
+                for opponent_id, rate in self.matchup_map[hero_id].items():
+                    idx = self.hero_index.get(opponent_id)
+                    if idx is not None:
+                        row[idx] = rate
+                continue
+            matchups = self.get_matchups(hero_id)
+            if matchups:
+                self._index_matchups(hero_id, matchups)
 
 
 def team_winrate(

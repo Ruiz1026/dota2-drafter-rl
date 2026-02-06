@@ -89,6 +89,7 @@ def reward_fn_factory(
     local_weight: float,
     final_weight: float,
 ):
+    cache.build_matrix(hero_pool)
     def reward_fn(prompts: List[str], completions: List[str], **kwargs) -> List[float]:
         rewards = []
         for prompt, completion in zip(prompts, completions):
@@ -119,20 +120,25 @@ def reward_fn_factory(
             else:
                 banned.append(hero_id)
 
-            start_team = team
-            final_radiant, final_dire = rollout_fill_picks(
-                cache,
-                hero_pool,
-                list(radiant_picks),
-                list(dire_picks),
-                set(banned),
-                start_team,
-            )
-            radiant_winrate = team_winrate(cache, final_radiant, final_dire)
-            if radiant_winrate is None:
+            if final_weight <= 0:
                 final_reward = 0.0
             else:
-                final_reward = radiant_winrate if team == 0 else (1.0 - radiant_winrate)
+                start_team = team
+                final_radiant, final_dire = rollout_fill_picks(
+                    cache,
+                    hero_pool,
+                    list(radiant_picks),
+                    list(dire_picks),
+                    set(banned),
+                    start_team,
+                )
+                radiant_winrate = team_winrate(cache, final_radiant, final_dire)
+                if radiant_winrate is None:
+                    final_reward = 0.0
+                else:
+                    final_reward = (
+                        radiant_winrate if team == 0 else (1.0 - radiant_winrate)
+                    )
 
             rewards.append(local_weight * local_reward + final_weight * final_reward)
         return rewards
@@ -153,7 +159,9 @@ def main():
     parser.add_argument("--drafts", default="drafts.jsonl", type=Path)
     parser.add_argument("--hero-key", default="hero_key.json", type=Path)
     parser.add_argument("--matchups-cache", default="hero_matchups.json", type=Path)
-    parser.add_argument("--base-model", default="Qwen/Qwen2.5-3B-Instruct")
+    parser.add_argument(
+        "--base-model", default="/root/autodl-tmp/models/Qwen2.5-3B-Instruct"
+    )
     parser.add_argument("--lora-path", default="./outputs/qwen2_5-3b-draft-model")
     parser.add_argument("--output-dir", default="./outputs/qwen2_5-3b-grpo")
     parser.add_argument("--num-generations", type=int, default=2)
@@ -184,7 +192,7 @@ def main():
         )
 
     hero_id_to_name, hero_pool = load_hero_data(args.hero_key)
-    cache = MatchupCache(cache_path=args.matchups_cache, fallback_api=True)
+    cache = MatchupCache(cache_path=args.matchups_cache, fallback_api=False)
 
     prompts = build_prompts(args.drafts, hero_id_to_name, args.max_examples)
     if not prompts:
@@ -206,6 +214,9 @@ def main():
     except Exception as exc:
         raise SystemExit(f"Missing training deps. Install with `pip install trl peft transformers torch`. Error: {exc}")
 
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
     tokenizer = AutoTokenizer.from_pretrained(args.base_model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -215,7 +226,7 @@ def main():
         torch_dtype=torch.float16,
         device_map="auto",
         trust_remote_code=True,
-        attn_implementation="eager",
+        attn_implementation="sdpa",
     )
     model = PeftModel.from_pretrained(base_model, args.lora_path, is_trainable=True)
 
